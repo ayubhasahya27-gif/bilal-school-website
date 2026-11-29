@@ -1,0 +1,376 @@
+<?php
+/**
+ * Plugin Name: Bilal School Manager
+ * Description: Online admissions + classes manager (custom CRUD module with MySQL) and contact form for Bilal Islamic High School Nakaloke. Creates starter pages and menu on activation.
+ * Version: 1.0.0
+ * Author: Hasahya
+ * Text Domain: bilal-school
+ */
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+require_once plugin_dir_path( __FILE__ ) . 'includes/content.php';
+
+/* ---------- Table names ---------- */
+function bilal_tables() {
+	global $wpdb;
+	return array(
+		'classes' => $wpdb->prefix . 'bilal_classes',
+		'apps'    => $wpdb->prefix . 'bilal_applications',
+	);
+}
+
+/* ---------- Activation: tables, sample classes, pages, menu ---------- */
+register_activation_hook( __FILE__, 'bilal_activate' );
+function bilal_activate() {
+	global $wpdb;
+	$t  = bilal_tables();
+	$cc = $wpdb->get_charset_collate();
+	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+	dbDelta( "CREATE TABLE {$t['classes']} (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		class_name VARCHAR(100) NOT NULL,
+		level VARCHAR(50) NOT NULL,
+		PRIMARY KEY  (id)
+	) $cc;" );
+
+	dbDelta( "CREATE TABLE {$t['apps']} (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		class_id BIGINT UNSIGNED NOT NULL,
+		applicant_name VARCHAR(150) NOT NULL,
+		date_of_birth DATE NOT NULL,
+		gender VARCHAR(10) NOT NULL,
+		parent_name VARCHAR(150) NOT NULL,
+		phone VARCHAR(30) NOT NULL,
+		email VARCHAR(100) NOT NULL DEFAULT '',
+		previous_school VARCHAR(150) NOT NULL DEFAULT '',
+		status VARCHAR(20) NOT NULL DEFAULT 'pending',
+		created_at DATETIME NOT NULL,
+		PRIMARY KEY  (id),
+		KEY class_id (class_id)
+	) $cc;" );
+
+	// Sample classes (edit or delete them in School Admissions > Classes).
+	if ( 0 === (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$t['classes']}" ) ) {
+		$sample = array(
+			'Senior 1' => 'O-Level', 'Senior 2' => 'O-Level', 'Senior 3' => 'O-Level',
+			'Senior 4' => 'O-Level', 'Senior 5' => 'A-Level', 'Senior 6' => 'A-Level',
+		);
+		foreach ( $sample as $name => $level ) {
+			$wpdb->insert( $t['classes'], array( 'class_name' => $name, 'level' => $level ) );
+		}
+	}
+
+	bilal_create_pages_and_menu();
+}
+
+function bilal_create_pages_and_menu() {
+	$ids = array();
+	foreach ( bilal_starter_pages() as $slug => $p ) {
+		$existing = get_page_by_path( $slug );
+		if ( $existing ) { $ids[ $slug ] = $existing->ID; continue; }
+		$ids[ $slug ] = wp_insert_post( array(
+			'post_title' => $p['title'], 'post_name' => $slug, 'post_content' => $p['content'],
+			'post_status' => 'publish', 'post_type' => 'page',
+		) );
+	}
+	if ( isset( $ids['home'] ) ) {
+		update_option( 'show_on_front', 'page' );
+		update_option( 'page_on_front', $ids['home'] );
+	}
+	if ( isset( $ids['news'] ) ) { update_option( 'page_for_posts', $ids['news'] ); }
+
+	// Sample SEO article saved as a draft for the owner to review and publish.
+	if ( ! get_page_by_path( 'how-to-choose-a-secondary-school-in-mbale', OBJECT, 'post' ) ) {
+		$a = bilal_seo_article();
+		wp_insert_post( array( 'post_title' => $a['title'], 'post_name' => 'how-to-choose-a-secondary-school-in-mbale',
+			'post_content' => $a['content'], 'post_status' => 'draft', 'post_type' => 'post' ) );
+	}
+
+	// Main menu
+	if ( ! wp_get_nav_menu_object( 'Main Menu' ) ) {
+		$menu_id = wp_create_nav_menu( 'Main Menu' );
+		foreach ( array( 'home', 'about', 'academics', 'admissions', 'staff', 'gallery', 'news', 'contact' ) as $i => $slug ) {
+			if ( empty( $ids[ $slug ] ) ) { continue; }
+			wp_update_nav_menu_item( $menu_id, 0, array(
+				'menu-item-title' => get_the_title( $ids[ $slug ] ), 'menu-item-object' => 'page',
+				'menu-item-object-id' => $ids[ $slug ], 'menu-item-type' => 'post_type',
+				'menu-item-status' => 'publish', 'menu-item-position' => $i + 1,
+			) );
+		}
+		$locations            = get_theme_mod( 'nav_menu_locations', array() );
+		$locations['primary'] = $menu_id;
+		set_theme_mod( 'nav_menu_locations', $locations );
+	}
+	flush_rewrite_rules();
+}
+
+/* ---------- Helpers ---------- */
+function bilal_post( $key ) {
+	return isset( $_POST[ $key ] ) ? wp_unslash( $_POST[ $key ] ) : '';
+}
+
+// Validates and cleans application data. Returns array or false.
+function bilal_clean_app() {
+	$dob = sanitize_text_field( bilal_post( 'date_of_birth' ) );
+	$d   = array(
+		'class_id'        => absint( bilal_post( 'class_id' ) ),
+		'applicant_name'  => sanitize_text_field( bilal_post( 'applicant_name' ) ),
+		'date_of_birth'   => $dob,
+		'gender'          => in_array( bilal_post( 'gender' ), array( 'Male', 'Female' ), true ) ? bilal_post( 'gender' ) : '',
+		'parent_name'     => sanitize_text_field( bilal_post( 'parent_name' ) ),
+		'phone'           => preg_replace( '/[^0-9+ ]/', '', bilal_post( 'phone' ) ),
+		'email'           => sanitize_email( bilal_post( 'email' ) ),
+		'previous_school' => sanitize_text_field( bilal_post( 'previous_school' ) ),
+	);
+	if ( ! $d['class_id'] || '' === $d['applicant_name'] || '' === $d['parent_name'] || '' === $d['phone'] || '' === $d['gender'] ) { return false; }
+	if ( ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $dob ) ) { return false; }
+	if ( '' !== bilal_post( 'email' ) && ! is_email( $d['email'] ) ) { return false; }
+	return $d;
+}
+
+function bilal_class_options( $selected = 0 ) {
+	global $wpdb;
+	$t   = bilal_tables();
+	$out = '';
+	foreach ( $wpdb->get_results( "SELECT id, class_name FROM {$t['classes']} ORDER BY id" ) as $c ) {
+		$out .= '<option value="' . esc_attr( $c->id ) . '"' . selected( (int) $selected, (int) $c->id, false ) . '>' . esc_html( $c->class_name ) . '</option>';
+	}
+	return $out;
+}
+
+/* ---------- Front end: admission form [bilal_admission_form] ---------- */
+add_shortcode( 'bilal_admission_form', 'bilal_admission_form_sc' );
+function bilal_admission_form_sc() {
+	global $wpdb;
+	$t   = bilal_tables();
+	$msg = '';
+	if ( isset( $_POST['bilal_apply'] ) ) {
+		if ( ! wp_verify_nonce( bilal_post( 'bilal_nonce' ), 'bilal_apply' ) ) {
+			$msg = '<div class="bilal-msg err">Session expired. Please try again.</div>';
+		} elseif ( '' !== bilal_post( 'website' ) ) {
+			$msg = '<div class="bilal-msg ok">Thank you.</div>'; // honeypot caught a bot
+		} else {
+			$d = bilal_clean_app();
+			if ( ! $d ) {
+				$msg = '<div class="bilal-msg err">Please fill all required fields correctly.</div>';
+			} else {
+				$d['status']     = 'pending';
+				$d['created_at'] = current_time( 'mysql' );
+				$wpdb->insert( $t['apps'], $d );
+				wp_mail( get_option( 'admin_email' ), 'New admission application: ' . $d['applicant_name'],
+					"Applicant: {$d['applicant_name']}\nParent/Guardian: {$d['parent_name']}\nPhone: {$d['phone']}\nEmail: {$d['email']}\nSee School Admissions in the WordPress dashboard." );
+				$msg = '<div class="bilal-msg ok">Your application was received. The school will contact you soon.</div>';
+			}
+		}
+	}
+	ob_start();
+	echo $msg; // already safe HTML built above
+	?>
+	<form method="post" class="bilal-form">
+		<?php wp_nonce_field( 'bilal_apply', 'bilal_nonce' ); ?>
+		<input type="text" name="website" class="bilal-hp" tabindex="-1" autocomplete="off">
+		<label>Class applying for *</label>
+		<select name="class_id" required><option value="">Select class</option><?php echo bilal_class_options(); // phpcs:ignore ?></select>
+		<label>Applicant full name *</label><input type="text" name="applicant_name" required>
+		<label>Date of birth *</label><input type="date" name="date_of_birth" required>
+		<label>Gender *</label>
+		<select name="gender" required><option value="">Select</option><option>Male</option><option>Female</option></select>
+		<label>Parent / guardian name *</label><input type="text" name="parent_name" required>
+		<label>Phone *</label><input type="tel" name="phone" required>
+		<label>Email (optional)</label><input type="email" name="email">
+		<label>Previous school (optional)</label><input type="text" name="previous_school">
+		<p><button type="submit" name="bilal_apply" value="1">Submit application</button></p>
+	</form>
+	<?php
+	return ob_get_clean();
+}
+
+/* ---------- Front end: contact form [bilal_contact_form] ---------- */
+add_shortcode( 'bilal_contact_form', 'bilal_contact_form_sc' );
+function bilal_contact_form_sc() {
+	$msg = '';
+	if ( isset( $_POST['bilal_contact'] ) ) {
+		$name = sanitize_text_field( bilal_post( 'c_name' ) );
+		$mail = sanitize_email( bilal_post( 'c_email' ) );
+		$text = sanitize_textarea_field( bilal_post( 'c_message' ) );
+		if ( ! wp_verify_nonce( bilal_post( 'bilal_cnonce' ), 'bilal_contact' ) ) {
+			$msg = '<div class="bilal-msg err">Session expired. Please try again.</div>';
+		} elseif ( '' !== bilal_post( 'website' ) ) {
+			$msg = '<div class="bilal-msg ok">Thank you.</div>';
+		} elseif ( '' === $name || ! is_email( $mail ) || '' === $text ) {
+			$msg = '<div class="bilal-msg err">Please enter your name, a valid email and a message.</div>';
+		} else {
+			wp_mail( get_option( 'admin_email' ), 'Website message from ' . $name, $text . "\n\nFrom: $name <$mail>", array( 'Reply-To: ' . $mail ) );
+			$msg = '<div class="bilal-msg ok">Thank you. Your message was sent.</div>';
+		}
+	}
+	ob_start();
+	echo $msg;
+	?>
+	<form method="post" class="bilal-form">
+		<?php wp_nonce_field( 'bilal_contact', 'bilal_cnonce' ); ?>
+		<input type="text" name="website" class="bilal-hp" tabindex="-1" autocomplete="off">
+		<label>Your name *</label><input type="text" name="c_name" required>
+		<label>Your email *</label><input type="email" name="c_email" required>
+		<label>Message *</label><textarea name="c_message" rows="5" required></textarea>
+		<p><button type="submit" name="bilal_contact" value="1">Send message</button></p>
+	</form>
+	<?php
+	return ob_get_clean();
+}
+
+/* ---------- Admin menu ---------- */
+add_action( 'admin_menu', function () {
+	add_menu_page( 'School Admissions', 'School Admissions', 'manage_options', 'bilal-apps', 'bilal_page_apps', 'dashicons-welcome-learn-more', 26 );
+	add_submenu_page( 'bilal-apps', 'Applications', 'Applications', 'manage_options', 'bilal-apps', 'bilal_page_apps' );
+	add_submenu_page( 'bilal-apps', 'Classes', 'Classes', 'manage_options', 'bilal-classes', 'bilal_page_classes' );
+} );
+
+/* ---------- Admin actions: Create / Update / Delete (prepared statements) ---------- */
+add_action( 'admin_init', 'bilal_admin_actions' );
+function bilal_admin_actions() {
+	if ( ! current_user_can( 'manage_options' ) ) { return; }
+	global $wpdb;
+	$t = bilal_tables();
+
+	// Create or update an application
+	if ( isset( $_POST['bilal_save_app'] ) ) {
+		check_admin_referer( 'bilal_save_app' );
+		$id = absint( bilal_post( 'id' ) );
+		$d  = bilal_clean_app();
+		if ( $d ) {
+			$d['status'] = in_array( bilal_post( 'status' ), array( 'pending', 'accepted', 'rejected' ), true ) ? bilal_post( 'status' ) : 'pending';
+			if ( $id ) {
+				$wpdb->update( $t['apps'], $d, array( 'id' => $id ) );
+			} else {
+				$d['created_at'] = current_time( 'mysql' );
+				$wpdb->insert( $t['apps'], $d );
+			}
+			wp_safe_redirect( admin_url( 'admin.php?page=bilal-apps&done=1' ) );
+			exit;
+		}
+	}
+	// Delete an application
+	if ( isset( $_GET['delete_app'] ) ) {
+		$id = absint( $_GET['delete_app'] );
+		check_admin_referer( 'bilal_del_app_' . $id );
+		$wpdb->delete( $t['apps'], array( 'id' => $id ), array( '%d' ) );
+		wp_safe_redirect( admin_url( 'admin.php?page=bilal-apps&done=1' ) );
+		exit;
+	}
+	// Create or update a class
+	if ( isset( $_POST['bilal_save_class'] ) ) {
+		check_admin_referer( 'bilal_save_class' );
+		$id   = absint( bilal_post( 'id' ) );
+		$data = array( 'class_name' => sanitize_text_field( bilal_post( 'class_name' ) ), 'level' => sanitize_text_field( bilal_post( 'level' ) ) );
+		if ( '' !== $data['class_name'] ) {
+			if ( $id ) { $wpdb->update( $t['classes'], $data, array( 'id' => $id ) ); } else { $wpdb->insert( $t['classes'], $data ); }
+			wp_safe_redirect( admin_url( 'admin.php?page=bilal-classes&done=1' ) );
+			exit;
+		}
+	}
+	// Delete a class (only if no applications use it)
+	if ( isset( $_GET['delete_class'] ) ) {
+		$id = absint( $_GET['delete_class'] );
+		check_admin_referer( 'bilal_del_class_' . $id );
+		$used = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$t['apps']} WHERE class_id = %d", $id ) );
+		if ( 0 === $used ) { $wpdb->delete( $t['classes'], array( 'id' => $id ), array( '%d' ) ); }
+		wp_safe_redirect( admin_url( 'admin.php?page=bilal-classes&done=' . ( $used ? 'used' : '1' ) ) );
+		exit;
+	}
+}
+
+/* ---------- Admin screen: Applications (Read with JOIN) ---------- */
+function bilal_page_apps() {
+	if ( ! current_user_can( 'manage_options' ) ) { wp_die( 'No access.' ); }
+	global $wpdb;
+	$t      = bilal_tables();
+	$action = isset( $_GET['action'] ) ? sanitize_key( $_GET['action'] ) : 'list';
+	$row    = null;
+	if ( 'edit' === $action && isset( $_GET['id'] ) ) {
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$t['apps']} WHERE id = %d", absint( $_GET['id'] ) ) );
+	}
+	echo '<div class="wrap"><h1>Admission Applications</h1>';
+	if ( isset( $_GET['done'] ) ) { echo '<div class="notice notice-success"><p>Saved.</p></div>'; }
+
+	if ( 'add' === $action || ( 'edit' === $action && $row ) ) {
+		$v = $row ? $row : (object) array( 'id' => 0, 'class_id' => 0, 'applicant_name' => '', 'date_of_birth' => '', 'gender' => '', 'parent_name' => '', 'phone' => '', 'email' => '', 'previous_school' => '', 'status' => 'pending' );
+		?>
+		<h2><?php echo $row ? 'Edit application' : 'Add application'; ?></h2>
+		<form method="post">
+			<?php wp_nonce_field( 'bilal_save_app' ); ?>
+			<input type="hidden" name="id" value="<?php echo esc_attr( $v->id ); ?>">
+			<table class="form-table">
+				<tr><th>Class</th><td><select name="class_id" required><option value="">Select</option><?php echo bilal_class_options( $v->class_id ); // phpcs:ignore ?></select></td></tr>
+				<tr><th>Applicant name</th><td><input type="text" name="applicant_name" class="regular-text" value="<?php echo esc_attr( $v->applicant_name ); ?>" required></td></tr>
+				<tr><th>Date of birth</th><td><input type="date" name="date_of_birth" value="<?php echo esc_attr( $v->date_of_birth ); ?>" required></td></tr>
+				<tr><th>Gender</th><td><select name="gender"><option <?php selected( $v->gender, 'Male' ); ?>>Male</option><option <?php selected( $v->gender, 'Female' ); ?>>Female</option></select></td></tr>
+				<tr><th>Parent / guardian</th><td><input type="text" name="parent_name" class="regular-text" value="<?php echo esc_attr( $v->parent_name ); ?>" required></td></tr>
+				<tr><th>Phone</th><td><input type="text" name="phone" value="<?php echo esc_attr( $v->phone ); ?>" required></td></tr>
+				<tr><th>Email</th><td><input type="email" name="email" class="regular-text" value="<?php echo esc_attr( $v->email ); ?>"></td></tr>
+				<tr><th>Previous school</th><td><input type="text" name="previous_school" class="regular-text" value="<?php echo esc_attr( $v->previous_school ); ?>"></td></tr>
+				<tr><th>Status</th><td><select name="status"><?php foreach ( array( 'pending', 'accepted', 'rejected' ) as $s ) { echo '<option value="' . esc_attr( $s ) . '"' . selected( $v->status, $s, false ) . '>' . esc_html( ucfirst( $s ) ) . '</option>'; } ?></select></td></tr>
+			</table>
+			<p><button class="button button-primary" name="bilal_save_app" value="1">Save</button> <a class="button" href="<?php echo esc_url( admin_url( 'admin.php?page=bilal-apps' ) ); ?>">Cancel</a></p>
+		</form></div>
+		<?php
+		return;
+	}
+
+	// READ: JOIN applications with classes, optional search
+	$search = isset( $_GET['s'] ) ? sanitize_text_field( wp_unslash( $_GET['s'] ) ) : '';
+	$sql    = "SELECT a.*, c.class_name FROM {$t['apps']} a INNER JOIN {$t['classes']} c ON a.class_id = c.id";
+	if ( '' !== $search ) {
+		$like = '%' . $wpdb->esc_like( $search ) . '%';
+		$rows = $wpdb->get_results( $wpdb->prepare( $sql . ' WHERE a.applicant_name LIKE %s OR a.parent_name LIKE %s OR a.phone LIKE %s ORDER BY a.created_at DESC', $like, $like, $like ) );
+	} else {
+		$rows = $wpdb->get_results( $sql . ' ORDER BY a.created_at DESC' );
+	}
+	?>
+	<p><a class="button button-primary" href="<?php echo esc_url( admin_url( 'admin.php?page=bilal-apps&action=add' ) ); ?>">Add application</a></p>
+	<form method="get"><input type="hidden" name="page" value="bilal-apps"><input type="search" name="s" value="<?php echo esc_attr( $search ); ?>" placeholder="Search name or phone"> <button class="button">Search</button></form>
+	<table class="widefat striped" style="margin-top:12px"><thead><tr><th>#</th><th>Applicant</th><th>Class</th><th>Parent / guardian</th><th>Phone</th><th>Status</th><th>Date</th><th>Actions</th></tr></thead><tbody>
+	<?php if ( ! $rows ) { echo '<tr><td colspan="8">No applications yet.</td></tr>'; }
+	foreach ( $rows as $r ) :
+		$edit = admin_url( 'admin.php?page=bilal-apps&action=edit&id=' . (int) $r->id );
+		$del  = wp_nonce_url( admin_url( 'admin.php?page=bilal-apps&delete_app=' . (int) $r->id ), 'bilal_del_app_' . (int) $r->id ); ?>
+		<tr><td><?php echo (int) $r->id; ?></td><td><?php echo esc_html( $r->applicant_name ); ?></td><td><?php echo esc_html( $r->class_name ); ?></td>
+		<td><?php echo esc_html( $r->parent_name ); ?></td><td><?php echo esc_html( $r->phone ); ?></td><td><?php echo esc_html( ucfirst( $r->status ) ); ?></td>
+		<td><?php echo esc_html( $r->created_at ); ?></td>
+		<td><a href="<?php echo esc_url( $edit ); ?>">Edit</a> | <a href="<?php echo esc_url( $del ); ?>" onclick="return confirm('Delete this application?');">Delete</a></td></tr>
+	<?php endforeach; ?>
+	</tbody></table></div>
+	<?php
+}
+
+/* ---------- Admin screen: Classes ---------- */
+function bilal_page_classes() {
+	if ( ! current_user_can( 'manage_options' ) ) { wp_die( 'No access.' ); }
+	global $wpdb;
+	$t   = bilal_tables();
+	$row = null;
+	if ( isset( $_GET['id'] ) ) { $row = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$t['classes']} WHERE id = %d", absint( $_GET['id'] ) ) ); }
+	echo '<div class="wrap"><h1>Classes</h1>';
+	if ( isset( $_GET['done'] ) ) {
+		echo ( 'used' === $_GET['done'] ) ? '<div class="notice notice-error"><p>This class has applications and cannot be deleted.</p></div>' : '<div class="notice notice-success"><p>Saved.</p></div>';
+	}
+	?>
+	<form method="post"><?php wp_nonce_field( 'bilal_save_class' ); ?>
+		<input type="hidden" name="id" value="<?php echo $row ? (int) $row->id : 0; ?>">
+		<input type="text" name="class_name" placeholder="Class name e.g. Senior 1" value="<?php echo $row ? esc_attr( $row->class_name ) : ''; ?>" required>
+		<input type="text" name="level" placeholder="Level e.g. O-Level" value="<?php echo $row ? esc_attr( $row->level ) : ''; ?>">
+		<button class="button button-primary" name="bilal_save_class" value="1"><?php echo $row ? 'Update class' : 'Add class'; ?></button>
+	</form>
+	<table class="widefat striped" style="margin-top:12px"><thead><tr><th>#</th><th>Class</th><th>Level</th><th>Applications</th><th>Actions</th></tr></thead><tbody>
+	<?php
+	// JOIN with COUNT to show how many applications each class has
+	$rows = $wpdb->get_results( "SELECT c.*, COUNT(a.id) AS total FROM {$t['classes']} c LEFT JOIN {$t['apps']} a ON a.class_id = c.id GROUP BY c.id ORDER BY c.id" );
+	foreach ( $rows as $r ) :
+		$del = wp_nonce_url( admin_url( 'admin.php?page=bilal-classes&delete_class=' . (int) $r->id ), 'bilal_del_class_' . (int) $r->id ); ?>
+		<tr><td><?php echo (int) $r->id; ?></td><td><?php echo esc_html( $r->class_name ); ?></td><td><?php echo esc_html( $r->level ); ?></td><td><?php echo (int) $r->total; ?></td>
+		<td><a href="<?php echo esc_url( admin_url( 'admin.php?page=bilal-classes&id=' . (int) $r->id ) ); ?>">Edit</a> | <a href="<?php echo esc_url( $del ); ?>" onclick="return confirm('Delete this class?');">Delete</a></td></tr>
+	<?php endforeach; ?>
+	</tbody></table></div>
+	<?php
+}
